@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+.dev.vars*
+.env*
+*.pem
+*.key
+*.jwk
+*.token
+private-material/
+__pycache__/

@@ -1,0 +1,70 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash, generateKeyPairSync} from 'node:crypto';
+import {createServer} from 'node:http';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {mkdtemp, writeFile, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join, resolve} from 'node:path';
+import worker, {publicKey} from '../src/worker.mjs';
+const execute = promisify(execFile);
+const token = 'ab'.repeat(32); // synthetic test token, never used for deployment
+const pair = generateKeyPairSync('ed25519');
+const jwk = pair.privateKey.export({format:'jwk'});
+const publicLine = () => 'ssh-ed25519 ' + Buffer.from(publicKey(jwk)).toString('base64');
+const env = {SIGNING_KEY_JWK:JSON.stringify(jwk), AUTH_TOKENS_JSON:JSON.stringify({test:createHash('sha256').update(token).digest('hex')}), SIGN_RATE_LIMIT:{limit:async()=>({success:true})}};
+const request = (body, auth=token, type='application/octet-stream') => new Request('https://signer.example/v1/sign',{method:'POST',body,headers:{authorization:'Bearer '+auth,'content-type':type}});
+test('Worker rejects missing/wrong token, invalid digest, method, media type, rate and config', async()=>{
+  assert.equal((await worker.fetch(request(Buffer.alloc(64),'00'.repeat(32)),env)).status,401);
+  assert.equal((await worker.fetch(request(Buffer.alloc(63)),env)).status,400);
+  assert.equal((await worker.fetch(request(Buffer.alloc(65)),env)).status,400);
+  assert.equal((await worker.fetch(request(Buffer.alloc(64),token,'application/json'),env)).status,415);
+  assert.equal((await worker.fetch(new Request('https://signer.example/v1/sign'),env)).status,405);
+  assert.equal((await worker.fetch(new Request('https://signer.example/v1/key'),env)).status,404);
+  assert.equal((await worker.fetch(request(Buffer.alloc(64)),{...env,SIGN_RATE_LIMIT:{limit:async()=>({success:false})}})).status,429);
+  assert.equal((await worker.fetch(request(Buffer.alloc(64)),{...env,SIGN_RATE_LIMIT:undefined})).status,503);
+  assert.equal((await worker.fetch(request(Buffer.alloc(64)),{...env,SIGNING_KEY_JWK:'{}'})).status,503);
+  const reply=await worker.fetch(request(Buffer.alloc(64)),env); assert.equal(reply.status,200); assert.equal(reply.headers.get('cache-control'),'no-store');
+});
+
+test('real git commits, rebase, cherry-pick, merge, tag; wrong signer and outage fail closed', async t=>{
+  const work=await mkdtemp(join(tmpdir(),'http-sshsig-test-'));
+  t.after(()=>rm(work,{recursive:true,force:true}));
+  let activeEnv=env;
+  const server=createServer(async(req,res)=>{
+    try { const chunks=[]; for await (const c of req) chunks.push(c);
+      const reply=await worker.fetch(new Request('http://localhost'+req.url,{method:req.method,headers:req.headers,body:Buffer.concat(chunks)}),activeEnv);
+      res.writeHead(reply.status,Object.fromEntries(reply.headers));res.end(Buffer.from(await reply.arrayBuffer()));
+    } catch {res.writeHead(500);res.end();}
+  });
+  await new Promise((ok,err)=>{server.once('error',err);server.listen(0,'127.0.0.1',ok);});
+  t.after(()=>new Promise(ok=>server.close(ok)));
+  const gitEnv={...process.env,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',HTTP_SSH_SIGNER_LOCAL_TEST:'1',HTTP_SSH_SIGNER_URL:`http://127.0.0.1:${server.address().port}/v1/sign`,HTTP_SSH_SIGNER_TOKEN:token,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1'};
+  const git=(...args)=>execute('git',args,{cwd:work,env:gitEnv});
+  const key=join(work,'signing.pub'), allowed=join(work,'allowed');
+  await writeFile(key,publicLine()+'\n'); await writeFile(allowed,'test@example.invalid '+publicLine()+'\n');
+  await git('init','-b','main');
+  for(const [name,val] of Object.entries({'user.name':'Test Signer','user.email':'test@example.invalid','gpg.format':'ssh','gpg.ssh.program':resolve('bin/http-ssh-sign'),'user.signingkey':key,'gpg.ssh.allowedSignersFile':allowed,'commit.gpgsign':'true','tag.gpgsign':'true'})) await git('config',name,val);
+  const commit=async(name,content)=>{await writeFile(join(work,name),content);await git('add',name);await git('commit','-m',name);await git('verify-commit','HEAD');};
+  await commit('base','base');
+  await git('branch','topic'); await commit('main','main');
+  await git('checkout','topic');await commit('topic','topic');
+  await git('rebase','main'); await git('verify-commit','HEAD');
+  const topic=(await git('rev-parse','HEAD')).stdout.trim();
+  await git('checkout','main');await git('cherry-pick',topic);await git('verify-commit','HEAD');
+  await git('checkout','topic');await commit('more','more');
+  await git('checkout','main');await git('merge','--no-ff','topic','-m','Merge topic');await git('verify-commit','HEAD');
+  await git('tag','-s','v-test','-m','Test tag');await git('verify-tag','v-test');
+  await git('commit','--amend','--no-edit');await git('verify-commit','HEAD');
+  const head=(await git('rev-parse','HEAD')).stdout.trim();
+  activeEnv={...env,SIGNING_KEY_JWK:JSON.stringify(generateKeyPairSync('ed25519').privateKey.export({format:'jwk'}))};
+  await assert.rejects(git('commit','--allow-empty','-m','wrong-key'));
+  assert.equal((await git('rev-parse','HEAD')).stdout.trim(),head);
+  activeEnv={...env,SIGN_RATE_LIMIT:{limit:async()=>({success:false})}};
+  await assert.rejects(git('commit','--allow-empty','-m','rate limit'));
+  assert.equal((await git('rev-parse','HEAD')).stdout.trim(),head);
+  activeEnv={...env,AUTH_TOKENS_JSON:'{}'};
+  await assert.rejects(git('commit','--allow-empty','-m','revoked'));
+  assert.equal((await git('rev-parse','HEAD')).stdout.trim(),head);
+});

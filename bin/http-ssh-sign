@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Git ssh-keygen-compatible HTTP client. Uses only the Python standard library."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def sign(args):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('-Y', choices=['sign'], required=True)
+    parser.add_argument('-n', choices=['git'], required=True)
+    parser.add_argument('-f', required=True)
+    parser.add_argument('-U', action='store_true')
+    parser.add_argument('file')
+    parsed = parser.parse_args(args)
+    url = os.environ['HTTP_SSH_SIGNER_URL']
+    parts = urlsplit(url)
+    local_test = os.getenv('HTTP_SSH_SIGNER_LOCAL_TEST') == '1' and parts.scheme == 'http' and parts.hostname in ('127.0.0.1', '::1')
+    if (parts.scheme != 'https' and not local_test) or not parts.hostname or parts.username or parts.password or parts.path != '/v1/sign' or parts.query or parts.fragment:
+        raise ValueError('invalid signing URL')
+    token = os.environ['HTTP_SSH_SIGNER_TOKEN']  # May be a proxy-substituted placeholder.
+    # Git passes a public key file. Verify the response against that exact key.
+    key_parts = Path(parsed.f).read_text().split()
+    if len(key_parts) < 2 or key_parts[0] != 'ssh-ed25519':
+        raise ValueError('expected Ed25519 public key')
+    with open(parsed.file, 'rb') as source:
+        digest = hashlib.file_digest(source, 'sha512').digest() if hasattr(hashlib, 'file_digest') else hashlib.sha512(source.read()).digest()
+    req = Request(url, data=digest, method='POST', headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/octet-stream'})
+    with build_opener(NoRedirect()).open(req, timeout=15) as reply:
+        signature = reply.read(4097)
+    if len(signature) > 4096 or not signature.startswith(b'-----BEGIN SSH SIGNATURE-----\n') or not signature.endswith(b'-----END SSH SIGNATURE-----\n'):
+        raise ValueError('invalid signature response')
+    with tempfile.TemporaryDirectory(prefix='http-ssh-sign-') as tmp:
+        allowed = Path(tmp, 'allowed_signers')
+        allowed.write_text('remote-signer ' + ' '.join(key_parts[:2]) + '\n')
+        sig = Path(tmp, 'signature')
+        sig.write_bytes(signature)
+        with open(parsed.file, 'rb') as source:
+            subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', str(allowed), '-I', 'remote-signer', '-n', 'git', '-s', str(sig)], stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    # Do not overwrite an existing output. Git reads this alongside its temp input.
+    with open(parsed.file + '.sig', 'xb') as out:
+        out.write(signature)
+
+def main(args):
+    if len(args) >= 2 and args[:2] == ['-Y', 'sign']:
+        try:
+            sign(args)
+            return 0
+        except Exception:
+            # Do not emit exceptions which could include URL/token/auth details.
+            print('HTTP SSH signing failed; refusing unsigned commit', file=sys.stderr)
+            return 1
+    if len(args) >= 2 and args[0] == '-Y' and args[1] in ('verify', 'find-principals', 'check-novalidate', 'match-principals'):
+        os.execvp('ssh-keygen', ['ssh-keygen'] + args)
+    print('Unsupported ssh-keygen mode', file=sys.stderr)
+    return 1
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
